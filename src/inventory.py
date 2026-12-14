@@ -191,6 +191,7 @@ def calculate_user_reorder_plan(
                     "status": "No matching sales forecast",
                     "suggested_order_qty": 0,
                     "requires_human_approval": False,
+                    "model_used": None,
                     "note": "Check that the product and store IDs match both files.",
                 }
             )
@@ -291,6 +292,7 @@ def calculate_user_reorder_plan(
                 "requires_human_approval": suggested_qty > 0,
                 "forecast_confidence": forecast["confidence"],
                 "forecast_method": forecast["method"],
+                "model_used": forecast.get("model_used", forecast["method"]),
                 "note": forecast["note"],
             }
         )

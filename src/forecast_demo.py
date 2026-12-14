@@ -1,3 +1,5 @@
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import json
 import math
@@ -256,97 +258,196 @@ def train_horizon_model(
     return model, metrics
 
 
-def main() -> None:
-    sales = load_sales_data("data/raw/train.csv")
-    featured = add_features(sales)
+def _train_single_prophet_sarima(task: tuple):
+    """Train Prophet (with SARIMA fallback) for a single store/item series."""
+    from src.user_forecasting import fit_prophet_model, fit_sarima_model
 
-    final_date = sales["date"].max()
-    validation_start = final_date - pd.Timedelta(days=90)
+    store_id, product_id, daily_sales = task
+    last_date = pd.Timestamp(daily_sales.index.max())
+    history_days = int(len(daily_sales))
 
-    models = {}
-    all_metrics = []
+    try:
+        model = fit_prophet_model(daily_sales)
+        return (str(store_id), str(product_id)), {
+            "model_used": "prophet",
+            "model": model,
+            "last_date": last_date,
+            "history_days": history_days,
+        }
+    except Exception:
+        model = fit_sarima_model(daily_sales)
+        return (str(store_id), str(product_id)), {
+            "model_used": "sarima",
+            "model": model,
+            "last_date": last_date,
+            "history_days": history_days,
+        }
 
-    for horizon in HORIZONS:
-        model, metrics = train_horizon_model(
-            featured_data=featured,
-            horizon=horizon,
-            validation_start=validation_start,
-            final_date=final_date,
-        )
-        models[horizon] = model
-        all_metrics.append(metrics)
 
-        print(f"\n{horizon}-day model validation")
-        for name, value in metrics.items():
-            print(f"{name}: {value}")
-
-    for horizon in HORIZONS:
-        target_column = f"target_{horizon}d"
-        all_rows = add_horizon_target(featured, horizon).dropna(
-            subset=FEATURE_COLUMNS + [target_column]
-        )
-
-        final_model = RandomForestRegressor(
-            n_estimators=50,
-            max_depth=14,
-            min_samples_leaf=2,
-            max_features=0.8,
-            n_jobs=-1,
-            random_state=42,
-        )
-        final_model.fit(
-            all_rows[FEATURE_COLUMNS],
-            all_rows[target_column],
-        )
-        models[horizon] = final_model
-
-    usable_rows = featured.dropna(subset=FEATURE_COLUMNS)
-
-    selected_history = usable_rows[
-        (usable_rows["store"] == 1)
-        & (usable_rows["item"] == 1)
-    ].sort_values("date")
-
-    if selected_history.empty:
-        raise ValueError("Could not find feature rows for store 1, item 1.")
-
-    latest_features = selected_history.iloc[[-1]]
-    latest_date = latest_features["date"].iloc[0]
-
-    print("\nDirect forecasts for store 1, item 1")
-
-    for horizon in HORIZONS:
-        predicted_total = float(
-            models[horizon].predict(latest_features[FEATURE_COLUMNS])[0]
-        )
-        predicted_total = max(0.0, predicted_total)
-
-        print(
-            f"{horizon} days after {latest_date.date()}: "
-            f"{predicted_total:.2f} total units"
-        )
-
-    models_folder = Path("models")
-    models_folder.mkdir(exist_ok=True)
-
-    joblib.dump(
-        {
-            "models": models,
-            "feature_columns": FEATURE_COLUMNS,
-            "horizons": HORIZONS,
-        },
-        models_folder / "direct_horizon_models_compressed.joblib",
-        compress=3,
+def train_and_save_prophet_sarima_models(
+    sales: pd.DataFrame,
+    output_path: Path = Path("models/prophet_sarima_models_compressed.joblib"),
+    max_workers: int = 6,
+) -> dict:
+    """Pre-train Prophet (or SARIMA fallback) models for all series during training."""
+    from src.user_forecasting import (
+        PROPHET_MIN_HISTORY_DAYS,
+        SARIMA_MIN_HISTORY_DAYS,
+        SARIMA_ORDER,
+        SARIMA_SEASONAL_ORDER,
+        _prepare_daily_series,
     )
 
-    with (models_folder / "horizon_validation_metrics.json").open(
-        "w",
-        encoding="utf-8",
-    ) as metrics_file:
-        json.dump(all_metrics, metrics_file, indent=2)
+    min_days = min(PROPHET_MIN_HISTORY_DAYS, SARIMA_MIN_HISTORY_DAYS)
+    tasks = []
+    for (store_id, product_id), group in sales.groupby(
+        ["store", "item"],
+        dropna=False,
+    ):
+        daily_sales = _prepare_daily_series(group)
+        if len(daily_sales) >= min_days:
+            tasks.append((store_id, product_id, daily_sales))
 
-    print("\nSaved direct models to models/direct_horizon_models_compressed.joblib")
-    print("Saved metrics to models/horizon_validation_metrics.json")
+    trained_models = {}
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [
+            executor.submit(_train_single_prophet_sarima, task)
+            for task in tasks
+        ]
+        for future in as_completed(futures):
+            key, entry = future.result()
+            trained_models[key] = entry
+
+    bundle = {
+        "models": trained_models,
+        "horizons": HORIZONS,
+        "prophet_params": {
+            "yearly_seasonality": True,
+            "weekly_seasonality": "auto",
+            "daily_seasonality": False,
+            "seasonality_mode": "multiplicative",
+            "uncertainty_samples": 0,
+        },
+        "sarima_params": {
+            "order": SARIMA_ORDER,
+            "seasonal_order": SARIMA_SEASONAL_ORDER,
+        },
+    }
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(bundle, output_path, compress=3)
+    return bundle
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Train and save direct-horizon Random Forest and Prophet+SARIMA models."
+    )
+    parser.add_argument(
+        "--prophet-sarima-only",
+        action="store_true",
+        help="Train and save only the pre-trained Prophet+SARIMA model bundle.",
+    )
+    args = parser.parse_args()
+
+    sales = load_sales_data("data/raw/train.csv")
+
+    if not args.prophet_sarima_only:
+        featured = add_features(sales)
+
+        final_date = sales["date"].max()
+        validation_start = final_date - pd.Timedelta(days=90)
+
+        models = {}
+        all_metrics = []
+
+        for horizon in HORIZONS:
+            model, metrics = train_horizon_model(
+                featured_data=featured,
+                horizon=horizon,
+                validation_start=validation_start,
+                final_date=final_date,
+            )
+            models[horizon] = model
+            all_metrics.append(metrics)
+
+            print(f"\n{horizon}-day model validation")
+            for name, value in metrics.items():
+                print(f"{name}: {value}")
+
+        for horizon in HORIZONS:
+            target_column = f"target_{horizon}d"
+            all_rows = add_horizon_target(featured, horizon).dropna(
+                subset=FEATURE_COLUMNS + [target_column]
+            )
+
+            final_model = RandomForestRegressor(
+                n_estimators=50,
+                max_depth=14,
+                min_samples_leaf=2,
+                max_features=0.8,
+                n_jobs=-1,
+                random_state=42,
+            )
+            final_model.fit(
+                all_rows[FEATURE_COLUMNS],
+                all_rows[target_column],
+            )
+            models[horizon] = final_model
+
+        usable_rows = featured.dropna(subset=FEATURE_COLUMNS)
+
+        selected_history = usable_rows[
+            (usable_rows["store"] == 1)
+            & (usable_rows["item"] == 1)
+        ].sort_values("date")
+
+        if selected_history.empty:
+            raise ValueError("Could not find feature rows for store 1, item 1.")
+
+        latest_features = selected_history.iloc[[-1]]
+        latest_date = latest_features["date"].iloc[0]
+
+        print("\nDirect forecasts for store 1, item 1")
+
+        for horizon in HORIZONS:
+            predicted_total = float(
+                models[horizon].predict(latest_features[FEATURE_COLUMNS])[0]
+            )
+            predicted_total = max(0.0, predicted_total)
+
+            print(
+                f"{horizon} days after {latest_date.date()}: "
+                f"{predicted_total:.2f} total units"
+            )
+
+        models_folder = Path("models")
+        models_folder.mkdir(exist_ok=True)
+
+        joblib.dump(
+            {
+                "models": models,
+                "feature_columns": FEATURE_COLUMNS,
+                "horizons": HORIZONS,
+            },
+            models_folder / "direct_horizon_models_compressed.joblib",
+            compress=3,
+        )
+
+        with (models_folder / "horizon_validation_metrics.json").open(
+            "w",
+            encoding="utf-8",
+        ) as metrics_file:
+            json.dump(all_metrics, metrics_file, indent=2)
+
+        print("\nSaved direct models to models/direct_horizon_models_compressed.joblib")
+        print("Saved metrics to models/horizon_validation_metrics.json")
+
+    ps_bundle = train_and_save_prophet_sarima_models(sales)
+    print(
+        f"\nSaved {len(ps_bundle['models'])} pre-trained Prophet/SARIMA models "
+        "to models/prophet_sarima_models_compressed.joblib"
+    )
 
 
 if __name__ == "__main__":
