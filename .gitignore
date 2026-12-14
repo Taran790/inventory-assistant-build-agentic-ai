@@ -18,4 +18,5 @@ models/
 !models/
 models/*
 !models/direct_horizon_models_compressed.joblib
+!models/prophet_sarima_models_compressed.joblib
 !models/horizon_validation_metrics.json
